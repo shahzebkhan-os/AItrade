@@ -22,8 +22,15 @@ from src.utils.leakage import detect_leakage
 from src.models.random_forest import RFModel
 from sklearn.metrics import accuracy_score
 
+try:
+    from kiteconnect import KiteConnect
+except Exception:
+    KiteConnect = None
+
 
 KITE_LTP_CACHE = {}
+KITE_CLIENT = None
+KITE_OPT_MAP = {}
 
 
 def _load_env_file(path: str):
@@ -169,6 +176,32 @@ def process_symbol(symbol: str):
     except Exception:
         pass
 
+    # Kite option-chain snapshot (ATM) if available
+    ce_ltp = pe_ltp = ce_oi = pe_oi = 0.0
+    try:
+        if KITE_CLIENT and symbol in KITE_OPT_MAP and price_override:
+            opts = KITE_OPT_MAP.get(symbol, [])
+            if opts:
+                # choose ATM strike
+                strike = min(opts, key=lambda o: abs((o.get('strike') or 0) - price_override)).get('strike')
+                ce = next((o for o in opts if o.get('strike') == strike and o.get('option_type') == 'CE'), None)
+                pe = next((o for o in opts if o.get('strike') == strike and o.get('option_type') == 'PE'), None)
+                tokens = []
+                if ce: tokens.append(f"NFO:{ce['tradingsymbol']}")
+                if pe: tokens.append(f"NFO:{pe['tradingsymbol']}")
+                if tokens:
+                    quotes = KITE_CLIENT.quote(tokens)
+                    if ce:
+                        q = quotes.get(f"NFO:{ce['tradingsymbol']}", {})
+                        ce_ltp = float(q.get('last_price') or 0)
+                        ce_oi = float(q.get('oi') or 0)
+                    if pe:
+                        q = quotes.get(f"NFO:{pe['tradingsymbol']}", {})
+                        pe_ltp = float(q.get('last_price') or 0)
+                        pe_oi = float(q.get('oi') or 0)
+    except Exception:
+        pass
+
     # fallback: use browser-scraped bulk CSV if present
     if option_price <= 0 or option_value <= 0 or not price_override:
         try:
@@ -208,13 +241,30 @@ def process_symbol(symbol: str):
     else:
         side = "NEUTRAL"
 
+    # If Kite option prices exist, override with live ATM
+    if ce_ltp or pe_ltp:
+        if side == "CALL":
+            option_price = ce_ltp or option_price
+            option_value = ce_oi or option_value
+        elif side == "PUT":
+            option_price = pe_ltp or option_price
+            option_value = pe_oi or option_value
+        else:
+            # pick higher OI leg
+            if ce_oi >= pe_oi:
+                option_price = ce_ltp or option_price
+                option_value = ce_oi or option_value
+            else:
+                option_price = pe_ltp or option_price
+                option_value = pe_oi or option_value
+
     return {
         "symbol": symbol,
         "price": float(price_override) if price_override else (float(df["Close"].iloc[-1, 0]) if "Close" in df.columns and hasattr(df["Close"], "ndim") and df["Close"].ndim > 1 else float(df["Close"].iloc[-1]) if "Close" in df.columns else 0.0),
         "confidence": prob,
         "suggested_option": side,
-        "option_price": float(top.get("cost", 0)),
-        "option_value": float(top.get("payoff", 0)),
+        "option_price": float(option_price or 0),
+        "option_value": float(option_value or 0),
         "regime": regime,
         "model_accuracy": model_acc,
         "model_coverage": model_cov,
@@ -244,12 +294,38 @@ def main():
     env_path = os.path.join(os.getcwd(), ".env")
     _load_env_file(env_path)
 
-    # warm Kite LTP cache (best-effort)
-    global KITE_LTP_CACHE
+    # warm Kite LTP cache + option map (best-effort)
+    global KITE_LTP_CACHE, KITE_CLIENT, KITE_OPT_MAP
     try:
         KITE_LTP_CACHE = fetch_kite_ltp(symbols)
     except Exception:
         KITE_LTP_CACHE = {}
+
+    # build Kite client + option map for ATM option prices
+    try:
+        api_key = os.getenv("KITE_API_KEY")
+        access_token = os.getenv("KITE_ACCESS_TOKEN")
+        if KiteConnect and api_key and access_token:
+            KITE_CLIENT = KiteConnect(api_key=api_key)
+            KITE_CLIENT.set_access_token(access_token)
+            instruments = KITE_CLIENT.instruments('NFO')
+            today = pd.Timestamp.now().date()
+            by_underlying = {}
+            for inst in instruments:
+                if inst.get('segment') != 'NFO-OPT':
+                    continue
+                name = inst.get('name')
+                exp = inst.get('expiry')
+                if not name or not exp or exp < today:
+                    continue
+                by_underlying.setdefault(name, []).append(inst)
+            # keep nearest expiry per symbol
+            for sym, opts in by_underlying.items():
+                nearest = min(set(o['expiry'] for o in opts))
+                KITE_OPT_MAP[sym] = [o for o in opts if o['expiry'] == nearest]
+    except Exception:
+        KITE_CLIENT = None
+        KITE_OPT_MAP = {}
 
     with mlflow.start_run():
         results = pool.run(symbols, process_symbol)
